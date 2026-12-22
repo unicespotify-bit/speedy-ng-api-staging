@@ -5878,6 +5878,141 @@ async function nexarAdminVirtualNumberRoutes(request, env, url, path, method) {
     );
   }
           }
+
+function nitroConfigured(env) {
+  return Boolean(env.NITRO_API_KEY && env.NITRO_API_URL);
+}
+async function nitroCall(env, fields) {
+  if (!nitroConfigured(env)) throw new Error("Nitro connection is not configured.");
+  const form = new URLSearchParams({ key: String(env.NITRO_API_KEY), ...fields });
+  const response = await fetch(String(env.NITRO_API_URL).replace(/\/$/, ""), {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString()
+  });
+  const raw = await response.text();
+  let data;
+  try { data = JSON.parse(raw); } catch { throw new Error("Nitro returned an unreadable response."); }
+  if (!response.ok || data?.error || data?.status === "error") {
+    const error = new Error(String(data?.error || data?.message || "Nitro request failed."));
+    error.status = response.status || 502;
+    throw error;
+  }
+  return data;
+}
+function nitroRows(data) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.services)) return data.services;
+  if (Array.isArray(data?.data)) return data.data;
+  return [];
+}
+async function nitroMarkup(env, service) {
+  const key = String(service.service ?? service.id ?? "*").slice(0,100);
+  return (await env.DB.prepare(`SELECT markup_type, markup_value FROM pricing_rules WHERE active=1
+    AND provider IN ('nitro','*') AND product IN ('social_boosting','*')
+    AND country IN ('*','NITRO') AND service IN (?, '*')
+    ORDER BY CASE WHEN provider='nitro' THEN 0 ELSE 1 END,
+    CASE WHEN product='social_boosting' THEN 0 ELSE 1 END,
+    CASE WHEN service=? THEN 0 ELSE 1 END LIMIT 1`).bind(key,key).first()) || {markup_type:"percent",markup_value:0};
+}
+async function nitroRates(env, rows) {
+  const setting=await env.DB.prepare("SELECT setting_value FROM app_settings WHERE setting_key='usd_ngn_rate'").first();
+  const fx=Number(setting?.setting_value || 0);
+  if (!Number.isFinite(fx) || fx<=0) throw new Error("Speedy USD exchange rate is not configured.");
+  const output=[];
+  for (const service of rows) {
+    const supplier=Number(service.rate);
+    if (!Number.isFinite(supplier) || supplier<0) continue;
+    const markup=await nitroMarkup(env,service);
+    const base=supplier/fx;
+    const value=Number(markup.markup_value||0);
+    const sell=markup.markup_type==="fixed" ? base+value : base*(1+value/100);
+    output.push({...service, supplier_rate_ngn:supplier, base_rate_usd:base, customer_rate_usd:sell,
+      markup_type:markup.markup_type, markup_value:value});
+  }
+  return output;
+}
+async function nitroSocialRoutes(request,env,url,path,method) {
+  if (path==="/api/admin/nitro/status" && method==="GET") {
+    const admin=await getAdmin(request,env); if(!admin)return jsonError("Administrator login required.",401,request);
+    try {
+      const [balance,services]=await Promise.all([nitroCall(env,{action:"balance"}),nitroCall(env,{action:"services"})]);
+      return respond({ok:true,connected:true,balance_ngn:Number(balance.balance??balance),services:await nitroRates(env,nitroRows(services))},200,request);
+    } catch(error) { return jsonError(providerErrorMessage(error),error.status===429?429:502,request); }
+  }
+  if (path==="/api/admin/nitro/services/refresh" && method==="POST") {
+    const admin=await getAdmin(request,env); if(!admin)return jsonError("Administrator login required.",401,request);
+    try { const data=await nitroCall(env,{action:"services"}); return respond({ok:true,services:await nitroRates(env,nitroRows(data))},200,request); }
+    catch(error){return jsonError(providerErrorMessage(error),error.status===429?429:502,request);}
+  }
+  if (path==="/api/customer/social-boost/nitro/services" && method==="GET") {
+    const customer=await getCustomer(request,env); if(!customer)return jsonError("A verified customer login is required.",401,request);
+    try {
+      const data=await nitroCall(env,{action:"services"});
+      const rows=await nitroRates(env,nitroRows(data));
+      return respond({ok:true,services:rows.map(x=>({service:x.service,id:x.service,name:x.name,type:x.type,category:x.category,platform:x.platform,description:x.description,min:x.min,max:x.max,refill:x.refill,cancel:false,rate_usd_per_1000:x.customer_rate_usd}))},200,request);
+    } catch(error){return jsonError(providerErrorMessage(error),error.status===429?429:502,request);}
+  }
+  if (path==="/api/customer/social-boost/nitro/purchase" && method==="POST") {
+    const customer=await getCustomer(request,env); if(!customer)return jsonError("A verified customer login is required.",401,request);
+    await ensureCustomerWallets(env,customer.id); await ensureSocialLogOrderSchema(env);
+    const body=await readBody(request); if(!body)return jsonError("Invalid order details.",400,request);
+    if(body.agreed!==true)return jsonError("Please confirm the no-cancellation notice before ordering.",400,request);
+    const sid=String(body.service||"").trim(), qty=Number(body.quantity), link=String(body.link||"").trim();
+    const key=String(request.headers.get("Idempotency-Key")||body.idempotency_key||"").trim();
+    if(!sid||sid.length>100||!Number.isSafeInteger(qty)||qty<1||!/^https:\/\//i.test(link)||link.length>2048)return jsonError("Enter valid service, quantity and HTTPS link details.",400,request);
+    if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,119}$/.test(key))return jsonError("A unique order key is required.",400,request);
+    const hashValue=await hash(JSON.stringify({sid,qty,link}));
+    const prior=await env.DB.prepare("SELECT r.request_hash,o.id FROM customer_order_requests r JOIN orders o ON o.id=r.order_id WHERE r.customer_id=? AND r.idempotency_key=?").bind(customer.id,key).first();
+    if(prior){if(prior.request_hash!==hashValue)return jsonError("This order key was used for different details.",409,request);const old=await env.DB.prepare("SELECT id,category,service,quantity,amount_minor,currency,status,created_at,updated_at FROM orders WHERE id=? AND customer_id=?").bind(prior.id,customer.id).first();return respond({ok:true,duplicate_request:true,order:customerSafeOrder(old)},200,request);}
+    try {
+      const data=await nitroCall(env,{action:"services"}), services=nitroRows(data), service=services.find(x=>String(x.service??x.id)===sid);
+      if(!service)return jsonError("This service is no longer available. Refresh the catalogue.",409,request);
+      const min=Number(service.min||1),max=Number(service.max||Number.MAX_SAFE_INTEGER);
+      if(qty<min||qty>max)return jsonError(`Quantity must be between ${min} and ${max}.`,400,request);
+      const rated=(await nitroRates(env,[service]))[0]; if(!rated)return jsonError("The supplier price could not be verified.",502,request);
+      const total=Math.round(rated.customer_rate_usd*qty/1000*100);
+      if(!Number.isSafeInteger(total)||total<1)return jsonError("Calculated order price is invalid.",502,request);
+      const id=crypto.randomUUID(),now=new Date().toISOString(),name=String(service.name||service.category||"Social Boosting").slice(0,160);
+      const reserve=await env.DB.batch([
+        env.DB.prepare("INSERT INTO orders (id,customer_id,category,service,country,amount_minor,currency,status,provider,created_at,updated_at,quantity,unit_amount_minor,provider_response_json,idempotency_key) VALUES (?,?,'social_boosting',?,'nitro',?,'USD','processing','nitro',?,?,?,?,?,?)").bind(id,customer.id,name,total,now,now,qty,Math.round(total/qty),JSON.stringify({service_id:sid,supplier_rate_ngn:service.rate,customer_rate_usd_per_1000:rated.customer_rate_usd}).slice(0,10000),key),
+        env.DB.prepare("UPDATE wallets SET balance_minor=balance_minor-?,updated_at=? WHERE customer_id=? AND currency='USD' AND balance_minor>=? AND EXISTS(SELECT 1 FROM orders WHERE id=? AND status='processing')").bind(total,now,customer.id,total,id),
+        env.DB.prepare("DELETE FROM orders WHERE id=? AND changes()=0").bind(id),
+        env.DB.prepare("INSERT INTO transactions (id,customer_id,type,currency,amount_minor,status,reference,description,created_at) SELECT ?,?,'social_boost_purchase','USD',?,'pending',?,?,? WHERE EXISTS(SELECT 1 FROM orders WHERE id=? AND status='processing')").bind(crypto.randomUUID(),customer.id,-total,`SB-${id}`,`Social Boosting: ${name}`,now,id),
+        env.DB.prepare("INSERT INTO customer_order_requests (customer_id,idempotency_key,request_hash,order_id,created_at) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM orders WHERE id=? AND status='processing')").bind(customer.id,key,hashValue,id,now,id)
+      ]);
+      if(Number(reserve[1]?.meta?.changes||0)!==1)return jsonError("Your USD wallet balance is not enough for this order.",409,request);
+      let result;
+      try { result=await nitroCall(env,{action:"add",service:sid,link,quantity:String(qty)}); }
+      catch(error){if(error.status>=400&&error.status<500&&error.status!==429){await refundNexarBoostOrder(env,customer.id,id,total,"Nitro rejected the order: "+providerErrorMessage(error));await env.DB.prepare("UPDATE transactions SET status='failed' WHERE reference=? AND status='pending'").bind(`SB-${id}`).run();return jsonError("The supplier rejected this order. Your USD wallet has been restored.",502,request);}await env.DB.prepare("UPDATE orders SET status='review',failure_reason=?,updated_at=? WHERE id=?").bind("Nitro order needs reconciliation; funds remain reserved.",new Date().toISOString(),id).run();return respond({ok:false,order_id:id,status:"review",message:"Your order is being checked. Your funds remain reserved."},202,request);}
+      const providerId=result.order??result.order_id??result.id;
+      if(providerId===undefined||providerId===null){await env.DB.prepare("UPDATE orders SET status='review',provider_response_json=?,failure_reason=?,updated_at=? WHERE id=?").bind(JSON.stringify(result).slice(0,100000),"Nitro did not return an order ID; manual reconciliation required.",new Date().toISOString(),id).run();return respond({ok:false,order_id:id,status:"review",message:"Your order is being checked. Your funds remain reserved."},202,request);}
+      await env.DB.batch([env.DB.prepare("UPDATE orders SET provider_order_id=?,provider_status='pending',provider_response_json=?,updated_at=? WHERE id=?").bind(String(providerId),JSON.stringify(result).slice(0,100000),new Date().toISOString(),id),env.DB.prepare("UPDATE transactions SET status='successful' WHERE reference=? AND status='pending'").bind(`SB-${id}`)]);
+      const order=await env.DB.prepare("SELECT id,category,service,country,quantity,amount_minor,currency,status,created_at,updated_at FROM orders WHERE id=? AND customer_id=?").bind(id,customer.id).first();
+      return respond({ok:true,order,message:"Your Social Boosting order has been placed. It cannot be cancelled."},201,request);
+    }catch(error){return jsonError(providerErrorMessage(error),error.status===429?429:502,request);}
+  }
+  const refresh=path.match(/^\/api\/customer\/social-boost\/nitro\/orders\/([^/]+)\/refresh$/);
+  if(refresh&&method==="POST"){
+    const customer=await getCustomer(request,env);if(!customer)return jsonError("A verified customer login is required.",401,request);
+    const id=decodeURIComponent(refresh[1]);
+    const order=await env.DB.prepare("SELECT id,customer_id,status,provider_order_id,amount_minor,currency FROM orders WHERE id=? AND customer_id=? AND category='social_boosting' AND provider='nitro'").bind(id,customer.id).first();
+    if(!order)return jsonError("Order not found.",404,request);
+    if(!order.provider_order_id)return respond({ok:true,order},202,request);
+    try{
+      const data=await nitroCall(env,{action:"status",order:String(order.provider_order_id)});
+      const row=Array.isArray(data)?data[0]:data;
+      const status=String(row.status||"pending").toLowerCase(),now=new Date().toISOString();
+      const failed=["failed","canceled","cancelled","refunded"].includes(status),done=["completed","complete","success"].includes(status);
+      if(failed){await refundNexarBoostOrder(env,customer.id,id,Number(order.amount_minor),"Nitro reports "+status);await env.DB.prepare("UPDATE transactions SET status='failed' WHERE reference=? AND status='pending'").bind(`SB-${id}`).run();}
+      else{await env.DB.prepare("UPDATE orders SET provider_status=?,status=?,provider_response_json=?,updated_at=? WHERE id=? AND customer_id=?").bind(status,done?"completed":"processing",JSON.stringify(row).slice(0,100000),now,id,customer.id).run();if(done)await env.DB.prepare("UPDATE transactions SET status='successful' WHERE reference=? AND status='pending'").bind(`SB-${id}`).run();}
+      const updated=await env.DB.prepare("SELECT id,category,service,quantity,amount_minor,currency,status,created_at,updated_at,failure_reason FROM orders WHERE id=? AND customer_id=?").bind(id,customer.id).first();
+      return respond({ok:true,order:updated,message:failed?"Order failed; your USD wallet has been restored.":done?"Order completed.":"Order is still processing."},200,request);
+    }catch(error){return jsonError(providerErrorMessage(error),error.status===429?429:502,request);}
+  }
+  return null;
+}
+
 function nexarMoneyFromService(service) {
   // Fail closed unless Nexar explicitly identifies a per-unit amount; do not guess whether a rate is per 1,000.
   const value = service?.unit_price ?? service?.price_per_unit;
