@@ -5960,7 +5960,7 @@ async function nitroSocialRoutes(request,env,url,path,method) {
     try {
       const data=await nitroCall(env,{action:"services"});
       const rows=await nitroRates(env,nitroRows(data));
-      return respond({ok:true,services:rows.map(x=>({service:x.service,id:x.service,name:x.name,type:x.type,category:x.category,platform:x.platform,description:x.description,min:x.min,max:x.max,refill:x.refill,cancel:false,rate_usd_per_1000:x.customer_rate_usd}))},200,request);
+      return respond({ok:true,services:rows.map(x=>({service:x.service,id:x.service,name:x.name,type:x.type,category:x.category,platform:x.platform,description:x.description,min:x.min,max:x.max,refill:x.refill,cancel:false,tier:x.tier,rate_usd_per_1000:x.customer_rate_usd}))},200,request);
     } catch(error){return jsonError(providerErrorMessage(error),error.status===429?429:502,request);}
   }
   if (path==="/api/customer/social-boost/nitro/purchase" && method==="POST") {
@@ -5969,10 +5969,13 @@ async function nitroSocialRoutes(request,env,url,path,method) {
     const body=await readBody(request); if(!body)return jsonError("Invalid order details.",400,request);
     if(body.agreed!==true)return jsonError("Please confirm the no-cancellation notice before ordering.",400,request);
     const sid=String(body.service||"").trim(), qty=Number(body.quantity), link=String(body.link||"").trim();
+    const extras={};
+    for(const field of ["comments","usernames","keywords","keyword","country","device","referrer"]) { const value=String(body[field]||"").trim(); if(value){if(value.length>5000)return jsonError("One of the additional fields is too long.",400,request);extras[field]=value;} }
+    if(extras.comments && extras.comments.split(/\\r?\\n/).filter(Boolean).length>100)return jsonError("Please keep custom comments to 100 lines or fewer.",400,request);
     const key=String(request.headers.get("Idempotency-Key")||body.idempotency_key||"").trim();
     if(!sid||sid.length>100||!Number.isSafeInteger(qty)||qty<1||!/^https:\/\//i.test(link)||link.length>2048)return jsonError("Enter valid service, quantity and HTTPS link details.",400,request);
     if(!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,119}$/.test(key))return jsonError("A unique order key is required.",400,request);
-    const hashValue=await hash(JSON.stringify({sid,qty,link}));
+    const hashValue=await hash(JSON.stringify({sid,qty,link,extras}));
     const prior=await env.DB.prepare("SELECT r.request_hash,o.id FROM customer_order_requests r JOIN orders o ON o.id=r.order_id WHERE r.customer_id=? AND r.idempotency_key=?").bind(customer.id,key).first();
     if(prior){if(prior.request_hash!==hashValue)return jsonError("This order key was used for different details.",409,request);const old=await env.DB.prepare("SELECT id,category,service,quantity,amount_minor,currency,status,created_at,updated_at FROM orders WHERE id=? AND customer_id=?").bind(prior.id,customer.id).first();return respond({ok:true,duplicate_request:true,order:customerSafeOrder(old)},200,request);}
     try {
@@ -5980,6 +5983,12 @@ async function nitroSocialRoutes(request,env,url,path,method) {
       if(!service)return jsonError("This service is no longer available. Refresh the catalogue.",409,request);
       const min=Number(service.min||1),max=Number(service.max||Number.MAX_SAFE_INTEGER);
       if(qty<min||qty>max)return jsonError(`Quantity must be between ${min} and ${max}.`,400,request);
+      const serviceType=String(service.type||"Default").toLowerCase(), serviceText=String(service.name||"")+" "+String(service.description||"");
+      if((serviceType.includes("comment")||/custom comments/i.test(serviceText))&&!extras.comments)return jsonError("This service requires your comments, one per line.",400,request);
+      if(/mention/i.test(serviceText)&&!extras.usernames)return jsonError("This service requires the usernames to mention.",400,request);
+      if((serviceType==="seo"||/\\bseo\\b/i.test(serviceText))&&!extras.keywords&&!extras.keyword)return jsonError("This service requires keywords.",400,request);
+      if(/website traffic|web traffic/i.test(serviceText)&&(!extras.country||!extras.device))return jsonError("This traffic service requires country and device.",400,request);
+      if(serviceType.includes("subscription"))return jsonError("This subscription service is not available for ordering yet. Please choose a standard service.",400,request);
       const rated=(await nitroRates(env,[service]))[0]; if(!rated)return jsonError("The supplier price could not be verified.",502,request);
       const total=Math.round(rated.customer_rate_usd*qty/1000*100);
       if(!Number.isSafeInteger(total)||total<1)return jsonError("Calculated order price is invalid.",502,request);
@@ -5993,7 +6002,7 @@ async function nitroSocialRoutes(request,env,url,path,method) {
       ]);
       if(Number(reserve[1]?.meta?.changes||0)!==1)return jsonError("Your USD wallet balance is not enough for this order.",409,request);
       let result;
-      try { result=await nitroCall(env,{action:"add",service:sid,link,quantity:String(qty)}); }
+      try { result=await nitroCall(env,{action:"add",service:sid,link,quantity:String(qty),...extras}); }
       catch(error){if(error.status>=400&&error.status<500&&error.status!==429){await refundNexarBoostOrder(env,customer.id,id,total,"Nitro rejected the order: "+providerErrorMessage(error));await env.DB.prepare("UPDATE transactions SET status='failed' WHERE reference=? AND status='pending'").bind(`SB-${id}`).run();return jsonError("The supplier rejected this order. Your USD wallet has been restored.",502,request);}await env.DB.prepare("UPDATE orders SET status='review',failure_reason=?,updated_at=? WHERE id=?").bind("Nitro order needs reconciliation; funds remain reserved.",new Date().toISOString(),id).run();return respond({ok:false,order_id:id,status:"review",message:"Your order is being checked. Your funds remain reserved."},202,request);}
       const providerId=result.order??result.order_id??result.id;
       if(providerId===undefined||providerId===null){await env.DB.prepare("UPDATE orders SET status='review',provider_response_json=?,failure_reason=?,updated_at=? WHERE id=?").bind(JSON.stringify(result).slice(0,100000),"Nitro did not return an order ID; manual reconciliation required.",new Date().toISOString(),id).run();return respond({ok:false,order_id:id,status:"review",message:"Your order is being checked. Your funds remain reserved."},202,request);}
