@@ -5906,24 +5906,34 @@ function nitroRows(data) {
   if (Array.isArray(data?.data)) return data.data;
   return [];
 }
-async function nitroMarkup(env, service) {
-  const key = String(service.service ?? service.id ?? "*").slice(0,100);
-  return (await env.DB.prepare(`SELECT markup_type, markup_value FROM pricing_rules WHERE active=1
-    AND provider IN ('nitro','*') AND product IN ('social_boosting','*')
-    AND country IN ('*','NITRO') AND service IN (?, '*')
-    ORDER BY CASE WHEN provider='nitro' THEN 0 ELSE 1 END,
-    CASE WHEN product='social_boosting' THEN 0 ELSE 1 END,
-    CASE WHEN service=? THEN 0 ELSE 1 END LIMIT 1`).bind(key,key).first()) || {markup_type:"percent",markup_value:0};
-}
 async function nitroRates(env, rows) {
-  const setting=await env.DB.prepare("SELECT setting_value FROM app_settings WHERE setting_key='usd_ngn_rate'").first();
+  // Read FX and all Nitro/global markup rules in two D1 queries total.
+  // Do not issue one D1 query per service: large catalogues can exceed
+  // Cloudflare's per-invocation subrequest limit.
+  const [setting, rulesResult] = await Promise.all([
+    env.DB.prepare("SELECT setting_value FROM app_settings WHERE setting_key='usd_ngn_rate'").first(),
+    env.DB.prepare(`SELECT provider, product, country, service, markup_type, markup_value
+      FROM pricing_rules
+      WHERE active=1
+        AND provider IN ('nitro','*')
+        AND product IN ('social_boosting','*')
+        AND country IN ('*','NITRO')
+      ORDER BY
+        CASE WHEN provider='nitro' THEN 0 ELSE 1 END,
+        CASE WHEN product='social_boosting' THEN 0 ELSE 1 END,
+        CASE WHEN service <> '*' THEN 0 ELSE 1 END`).all()
+  ]);
   const fx=Number(setting?.setting_value || 0);
   if (!Number.isFinite(fx) || fx<=0) throw new Error("Speedy USD exchange rate is not configured.");
+  const rules=rulesResult.results || [];
   const output=[];
   for (const service of rows) {
     const supplier=Number(service.rate);
     if (!Number.isFinite(supplier) || supplier<0) continue;
-    const markup=await nitroMarkup(env,service);
+    const key=String(service.service ?? service.id ?? "*").slice(0,100);
+    const markup=rules.find(rule => rule.service===key) ||
+      rules.find(rule => rule.service==="*") ||
+      {markup_type:"percent",markup_value:0};
     const base=supplier/fx;
     const value=Number(markup.markup_value||0);
     const sell=markup.markup_type==="fixed" ? base+value : base*(1+value/100);
