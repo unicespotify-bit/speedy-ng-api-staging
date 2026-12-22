@@ -6300,6 +6300,7 @@ async function supportRoutes(request, env, url, path, method) {
   const customerUnread = path === "/api/customer/support/unread";
   const customerMessages = path === "/api/customer/support/messages";
   const adminUnread = path === "/api/admin/support/unread";
+  const adminSupportCustomers = path === "/api/admin/support/customers";
   const adminConversations = path === "/api/admin/support/conversations";
   const adminConversationMatch = path.match(
     /^\/api\/admin\/support\/conversations\/([^/]+)$/
@@ -6313,6 +6314,7 @@ async function supportRoutes(request, env, url, path, method) {
 
   const isAdminRoute =
     adminUnread ||
+    adminSupportCustomers ||
     adminConversations ||
     Boolean(adminConversationMatch);
 
@@ -6429,6 +6431,25 @@ async function supportRoutes(request, env, url, path, method) {
   const admin = await getAdmin(request, env);
   if (!admin) {
     return jsonError("Administrator login required.", 401, request);
+  }
+
+  if (adminSupportCustomers && method === "GET") {
+    const q = String(url.searchParams.get("q") || "").trim().slice(0, 100);
+    if (q.length < 2) {
+      return respond({ ok: true, customers: [] }, 200, request);
+    }
+    const result = await env.DB.prepare(`
+      SELECT id, email, created_at
+      FROM customers
+      WHERE email LIKE ? COLLATE NOCASE OR id LIKE ?
+      ORDER BY created_at DESC
+      LIMIT 25
+    `).bind(`%${q}%`, `%${q}%`).all();
+
+    return respond({
+      ok: true,
+      customers: result.results || []
+    }, 200, request);
   }
 
   if (adminUnread && method === "GET") {
@@ -6778,20 +6799,94 @@ if (method === "PATCH" && nexarReadMatch) {
       VALUES (?, ?, ?, ?, 1, ?, ?, ?)
     `).bind(id, title, message, type, now, now, admin.id).run();
 
+    const customersResult = await env.DB.prepare(
+      "SELECT id, email FROM customers ORDER BY created_at ASC"
+    ).all();
+    const customers = customersResult.results || [];
+    const supportText = `📢 ${title}\\n\\n${message}`;
+    let supportMessagesCreated = 0;
+
+    for (let offset = 0; offset < customers.length; offset += 100) {
+      const batch = customers.slice(offset, offset + 100).map(customer =>
+        env.DB.prepare(`
+          INSERT INTO support_messages
+            (id, customer_id, sender_type, sender_id, message, created_at)
+          VALUES (?, ?, 'admin', ?, ?, ?)
+        `).bind(crypto.randomUUID(), customer.id, admin.id, supportText, now)
+      );
+      if (batch.length) {
+        await env.DB.batch(batch);
+        supportMessagesCreated += batch.length;
+      }
+    }
+
+    let emailsSent = 0;
+    let emailsFailed = 0;
+    let emailStatus = "not_configured";
+    if (env.RESEND_API_KEY && env.EMAIL_FROM) {
+      emailStatus = "configured";
+      for (let offset = 0; offset < customers.length; offset += 100) {
+        const batch = customers.slice(offset, offset + 100).filter(customer =>
+          /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(String(customer.email || ""))
+        ).map(customer => ({
+          from: env.EMAIL_FROM,
+          to: [customer.email],
+          subject: `Speedy.ng: ${title}`,
+          html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#14213d"><h2>${title.replace(/[&<>"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]))}</h2><p style="white-space:pre-wrap">${message.replace(/[&<>"']/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[ch]))}</p><p>Speedy.ng Support</p></div>`
+        }));
+        const invalidCount = customers.slice(offset, offset + 100).length - batch.length;
+        emailsFailed += invalidCount;
+        if (!batch.length) continue;
+        try {
+          const response = await fetch("https://api.resend.com/emails/batch", {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${env.RESEND_API_KEY}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify(batch)
+          });
+          if (response.ok) {
+            emailsSent += batch.length;
+          } else {
+            emailsFailed += batch.length;
+            console.error("Announcement email batch failed:", (await response.text()).slice(0, 500));
+          }
+        } catch (error) {
+          emailsFailed += batch.length;
+          console.error("Announcement email batch request failed:", String(error?.message || error).slice(0, 300));
+        }
+      }
+    } else {
+      emailsFailed = customers.length;
+    }
+
     await env.DB.prepare(`
       INSERT INTO audit_logs (admin_id, action, detail, created_at)
       VALUES (?, ?, ?, ?)
     `).bind(
       admin.id,
       "announcement.created",
-      JSON.stringify({ announcement_id: id, title }),
+      JSON.stringify({
+        announcement_id: id,
+        title,
+        customers_count: customers.length,
+        support_messages_created: supportMessagesCreated,
+        emails_sent: emailsSent,
+        emails_failed: emailsFailed
+      }),
       now
     ).run();
 
     return respond({
       ok: true,
-      message: "Announcement created.",
-      id
+      message: "Announcement published to customer support.",
+      id,
+      customers_count: customers.length,
+      support_messages_created: supportMessagesCreated,
+      emails_sent: emailsSent,
+      emails_failed: emailsFailed,
+      email_status: emailStatus
     }, 201, request);
   }
 
