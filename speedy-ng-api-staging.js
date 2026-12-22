@@ -6804,6 +6804,8 @@ const nexarVirtualResponse = await nexarVirtualNumberRoutes(
   method
 );
 if (nexarVirtualResponse) return nexarVirtualResponse;
+  const nitroResponse = await nitroSocialRoutes(request, env, url, path, method);
+  if (nitroResponse) return nitroResponse;
   const nexarResponse = await nexarSocialBoostRoutes(request, env, url, path, method);
 if (nexarResponse) return nexarResponse;
 
